@@ -557,14 +557,61 @@ function timingSafeEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return mismatch === 0;
 }
 
-function extractLockOwner(body: string): string | undefined {
-	let owner = body.match(/<owner(?:\s[^>]*)?>([\s\S]*?)<\/owner>/i)?.[1];
-	if (owner === undefined) {
-		return undefined;
+function findChildElement(element: Element, localName: string): Element | null {
+	let lowerCaseLocalName = localName.toLowerCase();
+	for (const child of getChildElements(element)) {
+		if (child.localName.toLowerCase() === lowerCaseLocalName) {
+			return child;
+		}
 	}
+	return null;
+}
 
-	owner = owner.trim();
-	return owner === '' ? undefined : owner;
+function findDescendantElement(element: Element, localName: string): Element | null {
+	let lowerCaseLocalName = localName.toLowerCase();
+	// Iterative traversal: the body is client-controlled, and deeply nested XML
+	// would overflow the call stack with a recursive implementation.
+	let stack: Element[] = [element];
+	while (stack.length > 0) {
+		let current = stack.pop() as Element;
+		for (const child of getChildElements(current)) {
+			if (child.localName.toLowerCase() === lowerCaseLocalName) {
+				return child;
+			}
+			stack.push(child);
+		}
+	}
+	return null;
+}
+
+function parseLockRequestBody(body: string): { scope: 'exclusive' | 'shared'; owner: string | undefined } | null {
+	let document: Document | null;
+	try {
+		document = parseXmlDocument(body);
+		// Match on local names so namespace-prefixed elements (e.g. macOS webdavfs's
+		// <D:locktype><D:write/></D:locktype>) are recognized as well as unprefixed ones.
+		if (document === null || document.documentElement === null) {
+			return null;
+		}
+		if (findDescendantElement(document.documentElement, 'write') === null) {
+			return null;
+		}
+		let lockscopeElement = findDescendantElement(document.documentElement, 'lockscope');
+		let scope: 'exclusive' | 'shared' = 'exclusive';
+		if (lockscopeElement !== null && findChildElement(lockscopeElement, 'shared') !== null) {
+			scope = 'shared';
+		}
+		let ownerElement = findDescendantElement(document.documentElement, 'owner');
+		let owner = ownerElement === null ? undefined : serializeNodeChildren(ownerElement).trim();
+		return {
+			scope,
+			owner: owner === '' ? undefined : owner,
+		};
+	} catch {
+		// Hostile bodies can make the XML parser itself throw (e.g. its internal
+		// tree normalization on extreme nesting); degrade to a 400, not a 500.
+		return null;
+	}
 }
 
 function fromR2Object(object: R2Object | null | undefined): DavProperties {
@@ -1376,12 +1423,13 @@ async function handle_lock(request: Request, bucket: R2Bucket): Promise<Response
 	let { timeout, expiresAt } = parseTimeout(request.headers.get('Timeout'));
 	let body = await request.text();
 	// Per WebDAV, an empty LOCK request body indicates a lock refresh operation.
-	let requestedScope: LockDetails['scope'] = /<shared\b/i.test(body) ? 'shared' : 'exclusive';
-	let requestLockTokens = getRequestLockTokens(request);
-	if (body !== '' && !/<write\b/i.test(body)) {
+	let lockInfo = body === '' ? null : parseLockRequestBody(body);
+	if (body !== '' && lockInfo === null) {
 		return new Response('Bad Request', { status: 400 });
 	}
-	let owner = extractLockOwner(body);
+	let requestedScope: LockDetails['scope'] = lockInfo?.scope ?? 'exclusive';
+	let requestLockTokens = getRequestLockTokens(request);
+	let owner = lockInfo?.owner;
 	let lockResponse = await assertLockPermission(request, bucket, resource_path, {
 		ignoreSharedLocksOnTarget: body !== '' && requestedScope === 'shared',
 	});
@@ -1393,6 +1441,7 @@ async function handle_lock(request: Request, bucket: R2Bucket): Promise<Response
 	let resource = refreshTarget?.resource ?? (await bucket.head(resource_path));
 	let currentLocks = getLockDetails(resource?.customMetadata);
 	let existingLock = refreshTarget?.lockDetails;
+	let createdResource = false;
 	if (
 		refreshTarget === null &&
 		body === '' &&
@@ -1418,6 +1467,7 @@ async function handle_lock(request: Request, bucket: R2Bucket): Promise<Response
 		});
 		resource = await bucket.head(resource_path);
 		currentLocks = [];
+		createdResource = true;
 	}
 
 	if (resource === null) {
@@ -1470,7 +1520,9 @@ async function handle_lock(request: Request, bucket: R2Bucket): Promise<Response
 	return new Response(
 		`<?xml version="1.0" encoding="utf-8"?>\n<prop xmlns="DAV:"><lockdiscovery>${getLockDiscovery(updatedLocks)}</lockdiscovery></prop>`,
 		{
-			status: existingLock ? 200 : 201,
+			// RFC 4918 §7.3/§9.10.6: 201 only when the LOCK created a new resource;
+			// a new lock on an existing resource and a refresh are both 200.
+			status: createdResource ? 201 : 200,
 			headers: {
 				'Content-Type': 'application/xml; charset=utf-8',
 				'Lock-Token': `<urn:uuid:${lockDetails.token}>`,
