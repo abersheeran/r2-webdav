@@ -64,6 +64,37 @@ jobs:
           TESTS: basic copymove props locks
         run: TESTS="$TESTS" litmus -k "http://127.0.0.1:${WRANGLER_PORT}/" "${TEST_USERNAME}" "${TEST_PASSWORD}"
 
+      - name: LOCK regression check (namespace-prefixed body, as macOS webdavfs sends)
+        run: |
+          set -eu
+          body='<?xml version="1.0" encoding="utf-8"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>webdavfs-compat-check</D:owner></D:lockinfo>'
+          base_url="http://127.0.0.1:${WRANGLER_PORT}"
+          path="/webdavfs-prefixed-lock-check.txt"
+          # Remove any leftover state so the first LOCK hits an unmapped URL.
+          curl --silent --show-error --output /dev/null --user "${TEST_USERNAME}:${TEST_PASSWORD}" \
+            -X DELETE "${base_url}${path}" || true
+          check_lock() {
+            local expected="$1"
+            local response status token
+            response=$(curl --silent --show-error --include --user "${TEST_USERNAME}:${TEST_PASSWORD}" \
+              -X LOCK -H "Depth: 0" -H "Timeout: Second-3600" -H "Content-Type: application/xml" \
+              --data-binary "$body" \
+              --write-out '\n%{http_code}' \
+              "${base_url}${path}")
+            status=$(printf '%s' "$response" | tail -n 1)
+            token=$(printf '%s' "$response" | grep -o '<urn:uuid:[^>]*>' | head -n 1)
+            echo "LOCK ${path} -> ${status} (expected ${expected})"
+            test "${status}" = "${expected}"
+            test -n "${token}"
+            curl --silent --show-error --output /dev/null --user "${TEST_USERNAME}:${TEST_PASSWORD}" \
+              -X UNLOCK -H "Lock-Token: ${token}" \
+              "${base_url}${path}"
+          }
+          # First LOCK creates the resource at the unmapped URL (RFC 4918 section 7.3) -> 201.
+          # Second LOCK targets the now-existing resource -> 200.
+          check_lock "201"
+          check_lock "200"
+
       - name: Print Wrangler log on failure
         if: failure()
         run: cat /tmp/wrangler.log
